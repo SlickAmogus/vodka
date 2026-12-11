@@ -223,10 +223,19 @@ pub fn texture_drop() -> u32 {
 /// player's ([`govern`]).
 static SHED: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_CARD_SHED=0` turns [`govern`] off.
-fn shed_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_CARD_SHED"))
+/// Whether [`govern`] acts: the player's choice ([`ask_shed`]), off unless
+/// asked for.
+static SHED_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The player's choice (`larp_game::settings` `Target::TextureAuto`, the
+/// `texture_auto` option or `LARP_CARD_SHED`): whether the layer takes
+/// levels off the streamed textures by itself while the card's memory is
+/// past its budget ([`govern`]). Turned off, what it took off comes back.
+pub fn ask_shed(on: bool) {
+    SHED_ASKED.store(on, Relaxed);
+    if !on {
+        SHED.store(0, Relaxed);
+    }
 }
 
 /// What the system moved to the PC's memory before it counts as a spill:
@@ -285,9 +294,10 @@ fn past_budget(f: Figures, spilled: u64) -> bool {
 /// the use was over: the caches were long dropped, the title's demand is
 /// the title's, and the run stayed at a frame a second until it was closed.
 /// A level is given back after [`UNDER_FOR`] with [`RESTORE_ROOM`] to
-/// spare, once; a spill soon after that keeps the rest for the run.
+/// spare, once; a spill soon after that keeps the rest for the run. Only
+/// where the player asked for it ([`ask_shed`]).
 pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
-    if !shed_enabled() {
+    if !SHED_ASKED.load(Relaxed) {
         return;
     }
     let Some([own, shared]) = groups else { return };
@@ -325,7 +335,7 @@ pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
             g.stepped = Some(now);
             tracing::warn!(
                 "card memory: still past the budget ({} of {} MB, about {} MB moved off the card): streamed textures \
-                 now {} levels below the title's choice until there is room again (LARP_CARD_SHED=0 turns this off)",
+                 now {} levels below the title's choice until there is room again (the texture_auto option)",
                 mb(f.used),
                 mb(f.budget),
                 mb(spilled),
