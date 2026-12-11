@@ -212,9 +212,13 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 struct Left {
     heap: usize,
     at: std::time::Instant,
-    /// The last submission started when it was left behind, and how many
-    /// of [`LET_GO_AFTER`] were done.
-    started: u64,
+    /// The submit thread's frame when it was left behind, or at the last
+    /// pass of [`second`]'s over it.
+    frame: u64,
+    /// The last submission started once [`LET_GO_FRAMES`] frames had begun
+    /// since `frame`; `None` until then.
+    stamp: Option<u64>,
+    /// How many of [`LET_GO_AFTER`] were done.
     let_go: usize,
 }
 
@@ -233,6 +237,13 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// before the frame reset have run, and again for what was made of a
 /// record in between.
 const LET_GO_AFTER: [u64; 6] = [2, 6, 12, 30, 60, 120];
+/// Frames the submit thread must have begun since the reset, or since the
+/// pass before, before the stamp a pass waits for is taken: lists recorded
+/// before the reset are submitted after it, and only once the submit thread
+/// has begun that many frames is every one of them among the submissions
+/// started (`crate::slotfree`, which waits the same way before it gives a
+/// freed slot back).
+const LET_GO_FRAMES: u64 = 3;
 
 /// `LARP_ALIAS_LET_GO=0` leaves the slots as they are.
 fn let_go_enabled() -> bool {
@@ -246,8 +257,9 @@ fn let_go_enabled() -> bool {
 /// descriptor slot that showed it and that the title neither freed nor
 /// wrote again (`crate::descriptor::host` `HostHeap::kept` holds what a slot
 /// shows, so that a shader's read of a slot the title left finds memory).
-/// [`LET_GO_AFTER`] seconds after the reset, with every submission started
-/// by then finished, those slots are made null
+/// [`LET_GO_AFTER`] seconds after the reset, and once every list recorded
+/// before it has been submitted and has finished ([`LET_GO_FRAMES`]), those
+/// slots are made null
 /// (`crate::descriptor::unmake_showing`): the host copies go, and the heap
 /// with the last of them. A read of such a slot then finds zeros where it
 /// found a target of the size before.
@@ -255,16 +267,18 @@ pub(crate) fn second() {
     if !let_go_enabled() {
         return;
     }
-    let finished = crate::host::finished();
+    let (frame, finished) = (crate::frame::current(), crate::host::finished());
     let due: Vec<(usize, u64)> = {
         let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
         let mut due = Vec::new();
         for l in left.iter_mut() {
-            if let Some(&after) = LET_GO_AFTER.get(l.let_go)
-                && l.at.elapsed().as_secs() >= after
-                && finished >= l.started
-            {
-                l.let_go += 1;
+            let Some(&after) = LET_GO_AFTER.get(l.let_go) else { continue };
+            if l.stamp.is_none() && frame >= l.frame + LET_GO_FRAMES {
+                l.stamp = Some(crate::host::started());
+            }
+            if l.at.elapsed().as_secs() >= after && l.stamp.is_some_and(|stamp| finished >= stamp) {
+                // The next pass waits anew, for what was recorded up to this one.
+                (l.let_go, l.frame, l.stamp) = (l.let_go + 1, frame, None);
                 due.push((l.heap, after));
             }
         }
@@ -421,7 +435,7 @@ fn left_behind(layouts: &[Layout]) {
         return;
     }
     let dev1 = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok());
-    let (at, started) = (std::time::Instant::now(), crate::host::started());
+    let (at, frame) = (std::time::Instant::now(), crate::frame::current());
     let (mut all, mut lowered) = (0, 0);
     for heap in &heaps {
         // SAFETY: a plain query of a live heap.
@@ -437,7 +451,7 @@ fn left_behind(layouts: &[Layout]) {
                 lowered += 1;
             }
         }
-        LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(Left { heap: heap.as_raw() as usize, at, started, let_go: 0 });
+        LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(Left { heap: heap.as_raw() as usize, at, frame, stamp: None, let_go: 0 });
     }
     tracing::info!(
         "alias pool: the title placed the pool anew: {} heap(s) of the layout before, {} MB, stay until the last host copy in them \

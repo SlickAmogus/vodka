@@ -231,7 +231,11 @@ static SHED_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// `texture_auto` option or `LARP_CARD_SHED`): whether the layer takes
 /// levels off the streamed textures by itself while the card's memory is
 /// past its budget ([`govern`]). Turned off, what it took off comes back.
+/// Under [`GOVERN`]'s lock, as every change of [`SHED`] is: a step of
+/// [`govern`]'s in progress ends before the levels are given back, and the
+/// next one sees the choice.
 pub fn ask_shed(on: bool) {
+    let _g = GOVERN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     SHED_ASKED.store(on, Relaxed);
     if !on {
         SHED.store(0, Relaxed);
@@ -297,16 +301,20 @@ fn past_budget(f: Figures, spilled: u64) -> bool {
 /// spare, once; a spill soon after that keeps the rest for the run. Only
 /// where the player asked for it ([`ask_shed`]).
 pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
-    if !SHED_ASKED.load(Relaxed) {
-        return;
-    }
     let Some([own, shared]) = groups else { return };
     let asked = ASKED.load(Relaxed);
     let f = Figures { budget: if asked == 0 { own[0] } else { own[0].min(asked) }, system: own[0], used: own[1] };
     let named = crate::hostmem::now().total(crate::hostmem::Place::Pc);
     let unnamed = shared[1].saturating_sub(named);
     let mut g = GOVERN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Sampled whether the player asked for this or not: turned on in a run
+    // that has spilled already, the spill must not be taken for what is
+    // there by itself.
     g.base = g.base.min(unnamed);
+    if !SHED_ASKED.load(Relaxed) {
+        (g.over_since, g.under_since) = (None, None);
+        return;
+    }
     let spilled = unnamed - g.base;
     let now = Instant::now();
     let mb = |b: u64| b >> 20;
@@ -362,13 +370,14 @@ pub(crate) fn govern(groups: Option<[[u64; 4]; 2]>) {
             mb(spilled)
         );
     }
-    if SHED.load(Relaxed) == 0 || g.locked || f.used + RESTORE_ROOM > f.target() || spilled > SPILL_LEAST / 2 {
+    let shed = SHED.load(Relaxed);
+    if shed == 0 || g.locked || f.used + RESTORE_ROOM > f.target() || spilled > SPILL_LEAST / 2 {
         g.under_since = None;
         return;
     }
     let since = *g.under_since.get_or_insert(now);
     if now.duration_since(since) >= UNDER_FOR {
-        let shed = SHED.load(Relaxed) - 1;
+        let shed = shed - 1;
         SHED.store(shed, Relaxed);
         (g.restored, g.under_since) = (Some(now), None);
         tracing::info!(
