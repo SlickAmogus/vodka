@@ -523,7 +523,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "texture_auto",
         page: Page::Picture,
-        label: "Lower texture detail when VRAM runs out",
+        label: "Auto-lower textures",
         about: "While the card's memory is past its budget, streamed textures go one level coarser, then a second, and come back after two minutes with room to spare. Without it a card that fills (8 GB at high settings) can fall to a few frames a second until the game is restarted.",
         target: Target::TextureAuto,
         choices: SWITCH,
