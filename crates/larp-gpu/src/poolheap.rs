@@ -210,7 +210,9 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 /// A heap a frame reset left behind ([`left_behind`]), until the host
 /// destroys it.
 struct Left {
-    heap: usize,
+    /// The heap's number in [`HEAPS_ALIVE`], not its address: an address is
+    /// one a later heap may have.
+    id: u64,
     at: std::time::Instant,
     /// The submit thread's frame when it was left behind, or at the last
     /// pass of [`second`]'s over it.
@@ -224,9 +226,9 @@ struct Left {
 
 static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
 /// The host copies placed in a layout's heap that the host has not
-/// destroyed, by a number each: the heap and the copy, by address (keys
-/// only: neither is read through).
-static ALIVE: Mutex<Option<HashMap<u64, (usize, usize)>>> = Mutex::new(None);
+/// destroyed, by a number each: the heap's number and the copy's address (a
+/// key only: not read through).
+static ALIVE: Mutex<Option<HashMap<u64, (u64, usize)>>> = Mutex::new(None);
 /// The layouts' heaps the host has not destroyed, by a number each: the
 /// address and the bytes.
 static HEAPS_ALIVE: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
@@ -268,7 +270,7 @@ pub(crate) fn second() {
         return;
     }
     let (frame, finished) = (crate::frame::current(), crate::host::finished());
-    let due: Vec<(usize, u64)> = {
+    let due: Vec<(u64, u64)> = {
         let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
         let mut due = Vec::new();
         for l in left.iter_mut() {
@@ -279,19 +281,23 @@ pub(crate) fn second() {
             if l.at.elapsed().as_secs() >= after && l.stamp.is_some_and(|stamp| finished >= stamp) {
                 // The next pass waits anew, for what was recorded up to this one.
                 (l.let_go, l.frame, l.stamp) = (l.let_go + 1, frame, None);
-                due.push((l.heap, after));
+                due.push((l.id, after));
             }
         }
         due
     };
     for (heap, after) in due {
-        // Collected and the lock let go first: a copy that goes below takes
-        // itself out of `ALIVE` (`Tracked::release`).
-        let resources: std::collections::HashSet<usize> = ALIVE
+        // By the heap's number: the heap may have gone since `LEFT` was let
+        // go, and a heap made since may have its address, but never its
+        // number. Each copy by address with its own number, which the slot
+        // is asked for again under its lock ([`alive`]). Collected and the
+        // lock let go first: a copy that goes below takes itself out of
+        // `ALIVE` (`Tracked::release`).
+        let resources: HashMap<usize, u64> = ALIVE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map_or_else(Default::default, |a| a.values().filter(|k| k.0 == heap).map(|k| k.1).collect());
+            .map_or_else(Default::default, |a| a.iter().filter(|(_, k)| k.0 == heap).map(|(&id, k)| (k.1, id)).collect());
         if resources.is_empty() {
             continue;
         }
@@ -361,10 +367,10 @@ impl Tracked {
             let tracked = unsafe { Box::from_raw(this.cast::<Tracked>()) };
             if tracked.heap {
                 let gone = HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|h| h.remove(&tracked.id));
-                if let Some((heap, bytes)) = gone {
+                if let Some((_, bytes)) = gone {
                     let was_left = {
                         let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-                        left.iter().position(|l| l.heap == heap).map(|i| left.swap_remove(i))
+                        left.iter().position(|l| l.id == tracked.id).map(|i| left.swap_remove(i))
                     };
                     if let Some(l) = was_left {
                         tracing::info!(
@@ -399,15 +405,28 @@ fn attach(object: &ID3D12Object, id: u64, heap: bool) {
 /// `resource`, a host copy placed in `heap`, is in [`ALIVE`] until the host
 /// destroys it.
 fn track(resource: &ID3D12Resource, heap: &ID3D12Heap) {
+    let Some(heap) = heap_id(heap) else { return };
     let id = NEXT.fetch_add(1, Relaxed);
-    ALIVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id, (heap.as_raw() as usize, resource.as_raw() as usize));
+    ALIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (heap, resource.as_raw() as usize));
     if let Ok(object) = resource.cast::<ID3D12Object>() {
         attach(&object, id, false);
     }
+}
+
+/// The number of `heap`, a live layout's heap, in [`HEAPS_ALIVE`]. The
+/// caller holds the heap, so no other heap in the table has its address: one
+/// that had it took itself out as the host destroyed it.
+fn heap_id(heap: &ID3D12Heap) -> Option<u64> {
+    let at = heap.as_raw() as usize;
+    HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|h| h.iter().find(|(_, k)| k.0 == at).map(|(&id, _)| id))
+}
+
+/// Whether the host copy of number `id` is undestroyed and at `resource`.
+/// For a caller that holds the resource at that address: it is then that
+/// copy and no later resource the host made at the same address, since a
+/// copy takes its number out of [`ALIVE`] as the host destroys it.
+pub(crate) fn alive(id: u64, resource: usize) -> bool {
+    ALIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|a| a.get(&id).is_some_and(|k| k.1 == resource))
 }
 
 /// `heap`, a layout's, is in [`HEAPS_ALIVE`] until the host destroys it.
@@ -451,7 +470,10 @@ fn left_behind(layouts: &[Layout]) {
                 lowered += 1;
             }
         }
-        LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(Left { heap: heap.as_raw() as usize, at, frame, stamp: None, let_go: 0 });
+        // A heap that took no number ([`attach`] refused) is only lowered.
+        if let Some(id) = heap_id(heap) {
+            LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(Left { id, at, frame, stamp: None, let_go: 0 });
+        }
     }
     tracing::info!(
         "alias pool: the title placed the pool anew: {} heap(s) of the layout before, {} MB, stay until the last host copy in them \

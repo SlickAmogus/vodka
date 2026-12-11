@@ -1343,15 +1343,22 @@ impl HostHeap {
     }
 
     /// Makes every title slot that still shows one of `resources` (host
-    /// resources by address) a neutral or null view, as [`HostHeap::unmake`]
+    /// copies by address, each with its number) a neutral or null view, as [`HostHeap::unmake`]
     /// does, and lets the resource go: for host copies of objects the title
     /// ended whose slots it neither freed nor wrote again
     /// (`crate::poolheap` `second`). How many slots.
-    pub(crate) fn unmake_showing(&self, resources: &std::collections::HashSet<usize>) -> u32 {
+    pub(crate) fn unmake_showing(&self, resources: &std::collections::HashMap<usize, u64>) -> u32 {
         use windows::core::Interface;
+        // The address alone is not the copy: the one collected may have gone
+        // since and the host may have made another resource there, which a
+        // slot now shows. The slot holds what it shows, so the number still
+        // being that address's says it is the copy collected.
         let shows = |index: u32| {
             self.kept.get(index as usize).is_some_and(|k| {
-                k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| resources.contains(&(kept.as_raw() as usize)))
+                k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| {
+                    let at = kept.as_raw() as usize;
+                    resources.get(&at).is_some_and(|&id| crate::poolheap::alive(id, at))
+                })
             })
         };
         let mut n = 0;

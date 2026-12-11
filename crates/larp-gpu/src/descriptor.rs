@@ -312,8 +312,8 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 }
 
 /// Makes null every host slot, in every shader-visible heap, that still
-/// shows one of `resources` (host resources by address), and lets the
-/// resource go (`host::HostHeap::unmake_showing`). How many slots.
+/// shows one of `resources` (host copies by address, each with its number
+/// in `crate::poolheap`), and lets the resource go (`host::HostHeap::unmake_showing`). How many slots.
 ///
 /// [`view_slot_returning`] does this for a slot the title frees; this is
 /// for the slots it neither frees nor writes again. After a change of its
@@ -321,7 +321,7 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// had ended, and each held its target, and through it the whole heap the
 /// alias pool's host copies shared (`crate::poolheap`): 1.2 to 1.5 GB more
 /// at every change, for the run.
-pub(crate) fn unmake_showing(resources: &std::collections::HashSet<usize>) -> u32 {
+pub(crate) fn unmake_showing(resources: &std::collections::HashMap<usize, u64>) -> u32 {
     if resources.is_empty() {
         return 0;
     }
