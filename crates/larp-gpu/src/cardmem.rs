@@ -230,15 +230,18 @@ static SHED_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// The player's choice (`larp_game::settings` `Target::TextureAuto`, the
 /// `texture_auto` option or `LARP_CARD_SHED`): whether the layer takes
 /// levels off the streamed textures by itself while the card's memory is
-/// past its budget ([`govern`]). Turned off, what it took off comes back.
+/// past its budget ([`govern`]). Turned off, what it took off comes back
+/// and what [`govern`] remembers of its steps goes: turned on again it
+/// starts as in a new run, but for the spill's baseline.
 /// Under [`GOVERN`]'s lock, as every change of [`SHED`] is: a step of
 /// [`govern`]'s in progress ends before the levels are given back, and the
 /// next one sees the choice.
 pub fn ask_shed(on: bool) {
-    let _g = GOVERN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut g = GOVERN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     SHED_ASKED.store(on, Relaxed);
     if !on {
         SHED.store(0, Relaxed);
+        *g = Govern { base: g.base, over_since: None, under_since: None, stepped: None, restored: None, locked: false, said_none_left: false };
     }
 }
 

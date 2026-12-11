@@ -405,12 +405,13 @@ fn attach(object: &ID3D12Object, id: u64, heap: bool) {
 /// `resource`, a host copy placed in `heap`, is in [`ALIVE`] until the host
 /// destroys it.
 fn track(resource: &ID3D12Resource, heap: &ID3D12Heap) {
-    let Some(heap) = heap_id(heap) else { return };
+    // Entered only with the private data that takes it out again: an entry
+    // that stayed would name the address for whatever the host made there
+    // next.
+    let (Some(heap), Ok(object)) = (heap_id(heap), resource.cast::<ID3D12Object>()) else { return };
     let id = NEXT.fetch_add(1, Relaxed);
     ALIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (heap, resource.as_raw() as usize));
-    if let Ok(object) = resource.cast::<ID3D12Object>() {
-        attach(&object, id, false);
-    }
+    attach(&object, id, false);
 }
 
 /// The number of `heap`, a live layout's heap, in [`HEAPS_ALIVE`]. The
@@ -431,11 +432,11 @@ pub(crate) fn alive(id: u64, resource: usize) -> bool {
 
 /// `heap`, a layout's, is in [`HEAPS_ALIVE`] until the host destroys it.
 fn track_heap(heap: &ID3D12Heap, bytes: u64) {
+    // As [`track`]: no entry without what takes it out.
+    let Ok(object) = heap.cast::<ID3D12Object>() else { return };
     let id = NEXT.fetch_add(1, Relaxed);
     HEAPS_ALIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, (heap.as_raw() as usize, bytes));
-    if let Ok(object) = heap.cast::<ID3D12Object>() {
-        attach(&object, id, true);
-    }
+    attach(&object, id, true);
 }
 
 /// The heaps of `layouts`, which the title's frame reset left behind (a
