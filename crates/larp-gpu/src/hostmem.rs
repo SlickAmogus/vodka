@@ -392,6 +392,7 @@ static OVER: AtomicBool = AtomicBool::new(false);
 pub(crate) fn second() {
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     crate::cardmem::govern(groups);
+    crate::poolheap::second();
     let force_info = mem_log_enabled();
     if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
